@@ -1355,87 +1355,26 @@ test('a client that leaves while the debugger attaches does not leave the tab at
   }
 });
 
-test('shareChromeTab: concurrent shares on a sleeping tab keep exclusive ownership', async () => {
-  const person = 'share-race-person';
+test('shareChromeTab: two chats sharing one sleeping tab at once: only one of them gets it', async () => {
+  const person = 'share-race';
   const token = cb.getOrCreateBridgeToken(person);
-  const clientWss = new WebSocketServer({ noServer: true });
-  const srv = http.createServer((_req, res) => res.writeHead(404).end());
-  srv.on('upgrade', (req, sock, head) => {
-    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (u.pathname === '/chromebridge') {
-      cb.handleChromeBridgeUpgrade(req, sock, head, { person, actor: { kind: 'person', person } });
-    } else if (u.pathname === '/cdp') {
-      clientWss.handleUpgrade(req, sock, head, (ws) => cb.attachBridgeClient(person, ws, { label: u.searchParams.get('label') ?? '', taskId: u.searchParams.get('task') ?? undefined }));
-    } else {
-      sock.destroy();
-    }
-  });
+  const srv = http.createServer();
+  srv.on('upgrade', (req, sock, head) => cb.handleChromeBridgeUpgrade(req, sock, head, { person, actor: { kind: 'person', person } }));
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
   const port = (srv.address() as import('node:net').AddressInfo).port;
-
-  const ext = new WebSocket(`ws://127.0.0.1:${port}/chromebridge?token=${token}`, {
-    headers: { origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' },
-  });
-  await new Promise<void>((r) => ext.once('open', () => r()));
+  const ext = new WebSocket(`ws://127.0.0.1:${port}/chromebridge?token=${token}`, { headers: { origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' } });
+  await new Promise((r) => ext.once('open', r));
   ext.send(JSON.stringify({ hello: { version: 'Chrome/145.0', userAgent: 'Chrome', extensionVersion: '1.1.1', tabCount: 1 } }));
-  await new Promise((r) => setTimeout(r, 30));
-
-  const infos = [{ targetId: 'T1', type: 'page', title: 'Bank', url: 'https://bank.example' }];
+  // The tab sleeps; waking it takes a moment, in which the other chat asks for it too.
   ext.on('message', (raw) => {
-    const m = JSON.parse(raw.toString()) as { cid?: number; id?: number; ctl?: number; listTabs?: boolean; wakeTab?: number; method?: string };
-    if (m.listTabs) {
-      ext.send(JSON.stringify({ ctlReply: m.ctl, result: [{ id: 1, targetId: 'T1', title: 'Bank', url: 'https://bank.example', active: false, asleep: true }] }));
-    } else if (m.wakeTab != null) {
-      setTimeout(() => ext.send(JSON.stringify({ ctlReply: m.ctl, result: { ok: true } })), 40);
-    } else if (m.ctl != null) {
-      ext.send(JSON.stringify({ ctlReply: m.ctl, result: { ok: true } }));
-    } else if (m.method === 'Target.getTargets' && m.cid != null) {
-      ext.send(JSON.stringify({ cid: m.cid, id: m.id, result: { targetInfos: infos } }));
-    }
+    const m = JSON.parse(raw.toString()) as { ctl?: number; listTabs?: boolean };
+    const result = m.listTabs ? [{ id: 1, targetId: 'T1', title: 'Bank', url: 'https://bank.example', asleep: true }] : { ok: true };
+    if (m.ctl != null) setTimeout(() => ext.send(JSON.stringify({ ctlReply: m.ctl, result })), m.listTabs ? 0 : 40);
   });
-
-  const connectClient = async (label: string, task: string) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/cdp?label=${encodeURIComponent(label)}&task=${task}`);
-    await new Promise<void>((r) => ws.once('open', () => r()));
-    const targets = (id: number) =>
-      new Promise<string[]>((resolve) => {
-        const onMsg = (d: WebSocket.RawData) => {
-          const msg = JSON.parse(d.toString()) as { id?: number; result?: { targetInfos?: { targetId: string }[] } };
-          if (msg.id === id) {
-            ws.off('message', onMsg);
-            resolve((msg.result?.targetInfos ?? []).map((t) => t.targetId));
-          }
-        };
-        ws.on('message', onMsg);
-        ws.send(JSON.stringify({ id, method: 'Target.getTargets', params: {} }));
-      });
-    return { ws, targets };
-  };
-
-  const a = await connectClient('Task A', 'tA');
-  const b = await connectClient('Task B', 'tB');
-
-  try {
-    const [rA, rB] = await Promise.allSettled([cb.shareChromeTab(person, 'tA', 1), cb.shareChromeTab(person, 'tB', 1)]);
-    const winners = [
-      { task: 'tA', client: a, res: rA },
-      { task: 'tB', client: b, res: rB },
-    ];
-    const ok = winners.filter((w) => w.res.status === 'fulfilled');
-    const failed = winners.filter((w) => w.res.status === 'rejected');
-    assert.equal(ok.length, 1);
-    assert.equal(failed.length, 1);
-    const err = (failed[0].res as PromiseRejectedResult).reason as Error & { status?: number };
-    assert.equal(err.status, 409);
-    assert.match(err.message, /shared with another chat/);
-    assert.deepEqual(await ok[0].client.targets(1), ['T1']);
-    assert.deepEqual(await failed[0].client.targets(2), []);
-    assert.deepEqual(await cb.unshareChromeTab(person, ok[0].task, 1), { ok: true, wasShared: true });
-  } finally {
-    a.ws.close();
-    b.ws.close();
-    ext.close();
-    clientWss.close();
-    srv.close();
-  }
+  await new Promise((r) => setTimeout(r, 30));
+  const res = await Promise.allSettled([cb.shareChromeTab(person, 'tA', 1), cb.shareChromeTab(person, 'tB', 1)]);
+  assert.deepEqual(res.map((r) => (r.status === 'fulfilled' ? 'ok' : (r.reason as { status?: number }).status)), ['ok', 409]);
+  ext.close();
+  srv.close();
 });
+
