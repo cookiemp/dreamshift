@@ -877,3 +877,68 @@ test('runLoop: a message queued during the last step of a turn stays queued', as
     assert.equal(r.stopped, reply.text ? 'end' : 'max_steps', name);
   }
 });
+
+test('runLoop: onTool fires start once before finish on both throwing tools and invalid JSON arguments', async () => {
+  let step = 0;
+  const mockFetch = (async () => {
+    step += 1;
+    const body =
+      step === 1
+        ? JSON.stringify({
+            id: 'resp-1',
+            model: 'fake/model',
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    { id: 'tc-throw', type: 'function', function: { name: 'boom', arguments: '{}' } },
+                    { id: 'tc-badjson', type: 'function', function: { name: 'boom', arguments: '{not json' } },
+                  ],
+                },
+              },
+            ],
+          })
+        : JSON.stringify({
+            id: 'resp-2',
+            model: 'fake/model',
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'done' } }],
+          });
+    return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof fetch;
+
+  const events: { id: string; phase: 'start' | 'end' }[] = [];
+  await runLoop(
+    {
+      ...base('http://127.0.0.1:1/api', 'ontool-errors'),
+      builtins: false,
+      fetch: mockFetch,
+      tools: [
+        {
+          name: 'boom',
+          description: 'throws an error',
+          parameters: { type: 'object' },
+          call: async () => {
+            throw new Error('disk full');
+          },
+        },
+      ],
+      onTool: (id, _display, _input, result) => {
+        events.push({ id, phase: result ? 'end' : 'start' });
+      },
+    },
+    'run it',
+    'loop-ontool-errors',
+  );
+
+  assert.deepEqual(
+    events.filter((e) => e.id === 'tc-throw').map((e) => e.phase),
+    ['start', 'end'],
+  );
+  assert.deepEqual(
+    events.filter((e) => e.id === 'tc-badjson').map((e) => e.phase),
+    ['start', 'end'],
+  );
+});
