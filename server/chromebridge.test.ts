@@ -1377,4 +1377,3 @@ test('shareChromeTab: two chats sharing one sleeping tab at once: only one of th
   ext.close();
   srv.close();
 });
-
