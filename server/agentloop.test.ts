@@ -878,67 +878,12 @@ test('runLoop: a message queued during the last step of a turn stays queued', as
   }
 });
 
-test('runLoop: onTool fires start once before finish on both throwing tools and invalid JSON arguments', async () => {
-  let step = 0;
-  const mockFetch = (async () => {
-    step += 1;
-    const body =
-      step === 1
-        ? JSON.stringify({
-            id: 'resp-1',
-            model: 'fake/model',
-            choices: [
-              {
-                finish_reason: 'tool_calls',
-                message: {
-                  role: 'assistant',
-                  content: null,
-                  tool_calls: [
-                    { id: 'tc-throw', type: 'function', function: { name: 'boom', arguments: '{}' } },
-                    { id: 'tc-badjson', type: 'function', function: { name: 'boom', arguments: '{not json' } },
-                  ],
-                },
-              },
-            ],
-          })
-        : JSON.stringify({
-            id: 'resp-2',
-            model: 'fake/model',
-            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'done' } }],
-          });
-    return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
-  }) as unknown as typeof fetch;
-
-  const events: { id: string; phase: 'start' | 'end' }[] = [];
-  await runLoop(
-    {
-      ...base('http://127.0.0.1:1/api', 'ontool-errors'),
-      builtins: false,
-      fetch: mockFetch,
-      tools: [
-        {
-          name: 'boom',
-          description: 'throws an error',
-          parameters: { type: 'object' },
-          call: async () => {
-            throw new Error('disk full');
-          },
-        },
-      ],
-      onTool: (id, _display, _input, result) => {
-        events.push({ id, phase: result ? 'end' : 'start' });
-      },
-    },
-    'run it',
-    'loop-ontool-errors',
-  );
-
-  assert.deepEqual(
-    events.filter((e) => e.id === 'tc-throw').map((e) => e.phase),
-    ['start', 'end'],
-  );
-  assert.deepEqual(
-    events.filter((e) => e.id === 'tc-badjson').map((e) => e.phase),
-    ['start', 'end'],
-  );
+test('onTool: one start before the end, also for a tool that throws and for arguments that are not JSON', async () => {
+  const bad = { choices: [{ delta: { tool_calls: [{ index: 1, id: 'bad', type: 'function', function: { name: 'mcp__x__boom', arguments: '{not' } }] } }] };
+  const s = await fakeServer([{ calls: [{ name: 'mcp__x__boom', args: {} }], raw: [bad] }, { text: 'done' }]);
+  const events: string[] = [];
+  const boom = { name: 'mcp__x__boom', description: 'throws', parameters: { type: 'object', properties: {} }, call: async () => { throw new Error('boom'); } };
+  await runLoop({ ...base(s.url, 'ontool'), tools: [boom], onTool: (id, _n, _a, res) => events.push(`${id}:${res ? 'end' : 'start'}`) }, 'go', 'loop-ontool');
+  await s.close();
+  assert.deepEqual(events, ['call_1_0:start', 'call_1_0:end', 'bad:start', 'bad:end']);
 });
