@@ -432,7 +432,6 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
   };
 
   let last = 0;
-  let turnActive = false;
   /** The next message; 'end' once the output ended, 'timeout' after `ms`, 'abort' on a stop before the turn started. */
   const next = async (ms?: number): Promise<Rpc | 'end' | 'timeout' | 'abort'> => {
     // The message handed out before this one is handled now (its events went out).
@@ -445,7 +444,7 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
         return q.m;
       }
       if (closed) return 'end';
-      if (signal?.aborted && !turnActive) return 'abort';
+      if (signal?.aborted && !state.started) return 'abort';
       let timer: NodeJS.Timeout | undefined;
       const timedOut = await new Promise<boolean>((resolve) => {
         wake = () => resolve(false);
@@ -511,7 +510,7 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
 
   let interrupted = false;
   const onAbort = () => {
-    if (!interrupted && turnActive && mapper.threadId && mapper.turnId) {
+    if (!interrupted && state.started && mapper.threadId && mapper.turnId) {
       interrupted = true;
       opts.session?.on({ type: 'cancel' });
       request('turn/interrupt', { threadId: mapper.threadId, turnId: mapper.turnId });
@@ -603,6 +602,7 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
     };
 
     while (currentInput !== null) {
+      // A stop while the next queued turn was being taken: that turn does not start.
       if (signal?.aborted) {
         await stop(true);
         throw new Error('aborted');
@@ -614,7 +614,6 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
         throw new Error(turn.error.message || 'Codex could not start the turn.');
       }
       state.started = true;
-      turnActive = true;
       opts.session?.on({ type: 'prompt' });
       firstTurn = false;
       yield* mapper.feed(turn);
@@ -647,7 +646,6 @@ async function* run(spawnChild: AppServerSpawn, opts: AppServerTurnOptions, inpu
         }
         for (const e of mapper.feed(m)) yield e;
       }
-      turnActive = false;
       flushPending('Turn ended before steer completed.');
       if (interrupted || signal?.aborted) {
         await stop(true);
