@@ -887,3 +887,14 @@ test('onTool: one start before the end, also for a tool that throws and for argu
   await s.close();
   assert.deepEqual(events, ['call_1_0:start', 'call_1_0:end', 'bad:start', 'bad:end']);
 });
+
+test('complete: does not sleep before retrying a 5xx when signal aborts while reading the error body', async () => {
+  const controller = new AbortController();
+  const mockFetch = (async (_url: unknown, init?: RequestInit) => {
+    if (init?.signal?.aborted) throw new Error('aborted');
+    return { ok: false, status: 503, headers: new Headers(), text: async () => (controller.abort(), 'unavailable') } as unknown as Response;
+  }) as unknown as typeof fetch;
+  const t0 = Date.now();
+  await assert.rejects(() => complete({ baseUrl: 'http://127.0.0.1:1/v1', model: 'fake/model', signal: controller.signal, fetch: mockFetch }, [{ role: 'user', content: 'hi' }], []), /aborted/i);
+  assert.ok(Date.now() - t0 < 500);
+});

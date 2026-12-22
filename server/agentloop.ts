@@ -216,6 +216,7 @@ export async function complete(o: Pick<LoopOptions, 'baseUrl' | 'apiKey' | 'head
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
+      if (o.signal?.aborted) throw new Error('aborted');
       // A local Ollama's 5xx is no passing outage (a model that does not fit, its load timeout, a crashed runner):
       // asking again would only keep the chat silent for minutes before the error shows (#5784).
       if (res.status >= 500 && attempt < 2 && !ollama) {
