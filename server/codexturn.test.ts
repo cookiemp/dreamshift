@@ -459,3 +459,85 @@ test('AppServerMapper replays consecutive turns on the same thread cleanly', () 
   assert.equal(done[0].type, 'turn.completed');
   assert.equal(m.ended, 'completed');
 });
+
+test('appServerThread: Stop during nextTurn() sends no turn/start for turn 2 and no turn/interrupt for completed turn 1', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-cas-stop-next-'));
+  const script = path.join(dir, 'server.mjs');
+  const sentLog = path.join(dir, 'sent.jsonl');
+  fs.writeFileSync(
+    script,
+    `import fs from 'node:fs';
+import readline from 'node:readline';
+const out = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+let turnNum = 0;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(sentLog)}, line + '\\n');
+  if (m.method === 'initialize') out({ id: m.id, result: { userAgent: 'codex_cli_rs/0.178.0 (Linux; x86_64)' } });
+  else if (m.method === 'thread/start') out({ id: m.id, result: { thread: { id: 'thr-1' } } });
+  else if (m.method === 'turn/start') {
+    const id = 'turn-' + ++turnNum;
+    out({ id: m.id, result: { turn: { id } } });
+    out({ method: 'turn/started', params: { threadId: 'thr-1', turn: { id } } });
+    out({ method: 'turn/completed', params: { threadId: 'thr-1', turn: { id, status: 'completed' } } });
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`,
+  );
+  const ac = new AbortController();
+  let followUps = 1;
+  const thread = appServerThread(() => spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'pipe'] }), {
+    ...opts,
+    nextTurn: async () => {
+      if (followUps-- <= 0) return null;
+      ac.abort();
+      return { input: 'follow-up after stop' };
+    },
+  });
+  const { error } = await collect((await thread.runStreamed('first turn', { signal: ac.signal })).events);
+  const sent = fs.readFileSync(sentLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { method?: string });
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal((error as Error)?.message, 'aborted');
+  assert.equal(sent.filter((m) => m.method === 'turn/start').length, 1);
+  assert.equal(sent.filter((m) => m.method === 'turn/interrupt').length, 0);
+});
+
+test('appServerThread: Stop while turn 2 turn/start is pending aborts promptly', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-cas-stop-t2-'));
+  const script = path.join(dir, 'server.mjs');
+  fs.writeFileSync(
+    script,
+    `import readline from 'node:readline';
+const out = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+let turnNum = 0;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.method === 'initialize') out({ id: m.id, result: { userAgent: 'codex_cli_rs/0.178.0 (Linux; x86_64)' } });
+  else if (m.method === 'thread/start') out({ id: m.id, result: { thread: { id: 'thr-1' } } });
+  else if (m.method === 'turn/start' && ++turnNum === 1) {
+    out({ id: m.id, result: { turn: { id: 'turn-1' } } });
+    out({ method: 'turn/started', params: { threadId: 'thr-1', turn: { id: 'turn-1' } } });
+    out({ method: 'turn/completed', params: { threadId: 'thr-1', turn: { id: 'turn-1', status: 'completed' } } });
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`,
+  );
+  const ac = new AbortController();
+  let followUps = 1;
+  const thread = appServerThread(() => spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'pipe'] }), {
+    ...opts,
+    nextTurn: async () => {
+      if (followUps-- <= 0) return null;
+      setTimeout(() => ac.abort(), 50);
+      return { input: 'follow-up turn' };
+    },
+  });
+  const startedAt = Date.now();
+  const { error } = await collect((await thread.runStreamed('first turn', { signal: ac.signal })).events);
+  const elapsed = Date.now() - startedAt;
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal((error as Error)?.message, 'aborted');
+  assert.ok(elapsed < 5_000, `expected prompt abort, took ${elapsed}ms`);
+});
